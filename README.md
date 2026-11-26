@@ -1,0 +1,101 @@
+# FastRender · Wan2.2 Proxy → RGB Bridge
+
+把引擎或 LLM 生成的结构代理视频渲染成 RGB 视频。训练输入是**代理视频、prompt、RGB 首帧**，监督是逐帧对齐的 RGB 视频。模型以代理 latent 为渲染起点，用 Wan2.2-TI2V-5B 的 DiT 学习 RGB 端点。默认推理进行 **1 次 DiT 前向**，也支持 2 次前向。
+
+当前复现配置使用 Magpie 的完整 **158 帧、24 FPS、约 6.58 秒**片段，训练尺寸为 **576×320**。LLM 或场景引擎负责上游代理视频生成，本仓库接收其 MP4 输出。
+
+~~~text
+proxy.mp4 ── 冻结的 Wan VAE ────── proxy latent ──┐
+首帧 PNG ─── 冻结的 Wan VAE ────── 首帧 latent ─────┼─ Wan DiT + LoRA ─ RGB latent ─ VAE 解码 ─ RGB MP4
+prompt ──── 冻结的 UMT5 ───────── 文本特征 ────────┘
+RGB 真值 ─── 冻结的 Wan VAE ────── 训练时的端点监督
+~~~
+
+[数学过程与训练行为](docs/bridge.md) · [数据格式和目录结构](docs/data.md) · [全片训练配置](configs/train_magpie_full_b32.json)
+
+## 1. 环境
+
+复现环境是 Linux、Python 3.12、CUDA 13.0 PyTorch 和支持 BF16 的 NVIDIA GPU。全片配置在单机 8 张 H200 上使用，每卡 4 条视频。训练 launcher 使用 PyTorch DDP 和 Accelerate。
+
+~~~bash
+python3.12 -m venv envs/llm-w
+source envs/llm-w/bin/activate
+python -m pip install --upgrade pip
+python -m pip install torch==2.10.0 torchvision==0.25.0 \
+  --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -r requirements.txt
+~~~
+
+依赖文件固定了运行所用的 DiffSynth-Studio commit，以及训练、解码和推理的主要依赖。预装 PyTorch 的集群可使用与驱动匹配的 CUDA wheel，并保留上述 Torch 和 TorchVision 版本组合。[PyTorch 版本安装表](https://pytorch.org/get-started/previous-versions/)
+
+## 2. 模型与数据的位置
+
+| 资产 | 默认本地路径 | 来源 |
+| --- | --- | --- |
+| Wan2.2-TI2V-5B 原始权重、VAE、UMT5 和 tokenizer | `models/Wan2.2-TI2V-5B/` | [ModelScope](https://modelscope.cn/models/Wan-AI/Wan2.2-TI2V-5B) |
+| SolarRenderer 的 Magpie 分片 | `data/SolarRenderer-Data/train/magpie/` | [数据卡](https://huggingface.co/datasets/Enderfga/SolarRenderer-Data) · [GitCode 镜像](https://gitcode.com/hf_mirrors/Enderfga/SolarRenderer-Data) |
+| 有序 shard 清单 | `configs/magpie_all_shards.json` | 已随代码提供 |
+| 训练导出的 LoRA | `output/wan22-proxy-bridge-magpie-full-b32/` | 本地训练生成 |
+
+数据使用 Magpie 原始 WebDataset `.tar`。仓库清单固定 `magpie-00000.tar` 到 `magpie-00179.tar` 的顺序。模型文件名、数据版本、四件套格式和自制代理视频要求见[数据文档](docs/data.md)。模型与数据由使用者按各自上游条款获取。配置的 `model_dir`、`dataset_dir`、`selected_shards`、`output_dir` 均可指向绝对路径。相对路径以仓库根目录为基准运行。
+
+## 3. 训练
+
+先在单张卡上用一个真实样本验证 VAE、文本 encoder、DiT、LoRA 与端点损失连通。`preflight` 只跑一次前向，优化器步数为零。
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
+  --config configs/train_magpie_full_b32.json preflight --sample 0
+~~~
+
+在源码根目录、`llm-w` 环境中执行正式训练。下面这条命令会启动一个新任务。
+
+~~~bash
+mkdir -p logs
+set -o pipefail
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  bash scripts/train.sh configs/train_magpie_full_b32.json 8 \
+  2>&1 | tee logs/train-magpie-full-b32.log
+~~~
+
+| 配置 | 当前值 |
+| --- | --- |
+| 训练样本 | 180 个 shard，30,597 条完整配对 |
+| 时长与输入 | 158 个真实帧，24 FPS，576×320，VAE 接收补齐后的 161 帧 |
+| 实际 batch | 8 个进程 × 每卡 4 条 × 累积 1 次 = 32 |
+| 可训练参数 | Wan DiT rank-32 LoRA，`q`、`k`、`v`、`o`、`ffn.0`、`ffn.2` |
+| 优化器 | BF16 混合精度，FP32 LoRA 权重，AdamW，LR `1e-4`，weight decay `0.01`，梯度裁剪 `1.0` |
+| 步数 | 1,200 个优化器步，第一遍全量数据需要 957 步 |
+| 日志与权重 | 第 1 步和每 10 步记录 batch loss，每 100 步导出 LoRA |
+
+多卡进程数、`micro_batch_size`、`gradient_accumulation_steps` 与 `global_batch_size` 要相互匹配。读取其他 shard 子集时，按所选数据更新 shard 清单及 `expected_pairs`。新实验可在配置里单独指定 `output_dir`。已保存的 `step-*.safetensors` 和 `last.safetensors` 是供推理使用的 LoRA 权重，训练状态如优化器和 RNG 未包含在导出文件中，无法从它们精确恢复中断时的更新轨迹。
+
+## 4. 一步或两步渲染
+
+准备 158 帧、24 FPS 的代理 MP4、与第 1 帧配准的 RGB PNG、prompt 和训练导出的 LoRA。以下命令输出 158 帧 RGB 视频。
+
+~~~bash
+CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
+  --config configs/train_magpie_full_b32.json render \
+  --proxy /path/to/clip.condition.mp4 \
+  --reference /path/to/clip.first_frame.png \
+  --prompt "The camera tracks a small blue cart through a sunlit courtyard." \
+  --lora output/wan22-proxy-bridge-magpie-full-b32/step-000500.safetensors \
+  --output rendered.mp4 \
+  --steps 1
+~~~
+
+`--steps 2` 会用第一次预测与代理 latent 的中点再跑一次 DiT。一次或两次均按相同的模型和数据配置加载。
+
+## 项目文件
+
+| 路径 | 内容 |
+| --- | --- |
+| `train_bridge.py` | VAE 与 UMT5 条件编码、bridge 损失、DDP 训练、LoRA 导出、预检与渲染 |
+| `solar_pairs.py` | shard 索引、完整片段解码、帧时间对齐、prompt 清洗 |
+| `configs/` | 全片实验默认配置、180 个 shard 路径 |
+| `scripts/train.sh` | 按配置启动单机 DDP |
+| `examples/clip.json` | 自制数据元信息示例 |
+| `docs/` | 数学原理、数据约定和外部资产的目录布局 |
+
+上游 [Wan2.2](https://github.com/Wan-Video/Wan2.2) · [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio) · [SolarRenderer](https://github.com/Enderfga/SolarRenderer)
