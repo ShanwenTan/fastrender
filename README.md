@@ -2,7 +2,7 @@
 
 把引擎或 LLM 生成的结构代理视频渲染成 RGB 视频。训练输入是**代理视频、prompt、RGB 首帧**，监督是逐帧对齐的 RGB 视频。模型以代理 latent 为渲染起点，用 Wan2.2-TI2V-5B 的 DiT 学习 RGB 端点。默认推理进行 **1 次 DiT 前向**，也支持 2 次前向。
 
-当前复现配置使用 Magpie 的完整 **158 帧、24 FPS、约 6.58 秒**片段，训练尺寸为 **576×320**。LLM 或场景引擎负责上游代理视频生成，本仓库接收其 MP4 输出。
+训练先用 Magpie 短片做视觉对齐，再用完整 **158 帧、24 FPS、约 6.58 秒**片段做时序训练。训练尺寸为 **576×320**。LLM 或场景引擎负责上游代理视频生成，本仓库接收其 MP4 输出。
 
 ~~~text
 proxy.mp4 ── 冻结的 Wan VAE ────── proxy latent ──┐
@@ -35,40 +35,42 @@ python -m pip install -r requirements.txt
 | Wan2.2-TI2V-5B 原始权重、VAE、UMT5 和 tokenizer | `models/Wan2.2-TI2V-5B/` | [ModelScope](https://modelscope.cn/models/Wan-AI/Wan2.2-TI2V-5B) |
 | SolarRenderer 的 Magpie 分片 | `data/SolarRenderer-Data/train/magpie/` | [数据卡](https://huggingface.co/datasets/Enderfga/SolarRenderer-Data) · [GitCode 镜像](https://gitcode.com/hf_mirrors/Enderfga/SolarRenderer-Data) |
 | 有序 shard 清单 | `configs/magpie_all_shards.json` | 已随代码提供 |
-| 训练导出的 LoRA | `output/wan22-proxy-bridge-magpie-full-b32/` | 本地训练生成 |
+| 训练导出的 LoRA | `output/wan22-proxy-bridge-magpie-stage{1,2}-*/` | 本地训练生成 |
 
 数据使用 Magpie 原始 WebDataset `.tar`。仓库清单固定 `magpie-00000.tar` 到 `magpie-00179.tar` 的顺序。模型文件名、数据版本、四件套格式和自制代理视频要求见[数据文档](docs/data.md)。模型与数据由使用者按各自上游条款获取。配置的 `model_dir`、`dataset_dir`、`selected_shards`、`output_dir` 均可指向绝对路径。相对路径以仓库根目录为基准运行。
 
-## 3. 训练
+## 3. 两阶段训练
 
-先在单张卡上用一个真实样本验证 VAE、文本 encoder、DiT、LoRA 与端点损失连通。`preflight` 只跑一次前向，优化器步数为零。
+先按原视频 ID 和固定 `split_seed` 划分 Magpie，同一条原视频的所有切片只属于一个阶段。两个阶段合计覆盖 30,597 条原视频。
+
+| 配置 | 阶段一 `short` · 视觉对齐 | 阶段二 `full` · 全片训练 |
+| --- | --- | --- |
+| 原视频 | 9,600 条 | 剩余 20,997 条 |
+| 实际样本 | 48,000 段，每条原视频等时间切 5 段 | 20,997 条完整视频 |
+| 真实帧 / VAE 输入 | 31 或 32 帧 / 33 帧 | 158 帧 / 161 帧 |
+| 输入时长 | 约 1.29–1.33 秒 | 约 6.58 秒 |
+| 起始权重 | 原始 Wan2.2 + 新建 LoRA | 原始 Wan2.2 + 阶段一的 `last.safetensors` |
+| 优化器步数 | 1,500 步，正好覆盖全部切片一次 | 1,200 步，第一遍全量数据需要 657 步 |
+
+两个阶段都使用 576×320、24 FPS，8 卡 × 每卡 4 条 × 累积 1 次 = 全局 batch 32。DiT 的 `q`、`k`、`v`、`o`、`ffn.0`、`ffn.2` 使用 rank-32 LoRA。优化器使用 BF16 混合精度和 FP32 LoRA 权重，AdamW 的学习率为 `1e-4`，weight decay 为 `0.01`，梯度裁剪为 `1.0`。阶段二载入阶段一的 LoRA，并新建 AdamW。
+
+在 `llm-w` 环境中，可先在单卡上检查短片阶段的一个样本。`preflight` 只做一次前向，优化器步数为零。
 
 ~~~bash
 CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
-  --config configs/train_magpie_full_b32.json preflight --sample 0
+  --config configs/train_magpie_full_b32.json preflight --stage short --sample 0
 ~~~
 
-在源码根目录、`llm-w` 环境中执行正式训练。下面这条命令会启动一个新任务。
+下面的命令顺序执行两个阶段。阶段一正常完成并写出最终 LoRA 后，launcher 才会启动阶段二。
 
 ~~~bash
-mkdir -p logs
-set -o pipefail
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-  bash scripts/train.sh configs/train_magpie_full_b32.json 8 \
-  2>&1 | tee logs/train-magpie-full-b32.log
+  bash scripts/train_curriculum.sh configs/train_magpie_full_b32.json 8
 ~~~
 
-| 配置 | 当前值 |
-| --- | --- |
-| 训练样本 | 180 个 shard，30,597 条完整配对 |
-| 时长与输入 | 158 个真实帧，24 FPS，576×320，VAE 接收补齐后的 161 帧 |
-| 实际 batch | 8 个进程 × 每卡 4 条 × 累积 1 次 = 32 |
-| 可训练参数 | Wan DiT rank-32 LoRA，`q`、`k`、`v`、`o`、`ffn.0`、`ffn.2` |
-| 优化器 | BF16 混合精度，FP32 LoRA 权重，AdamW，LR `1e-4`，weight decay `0.01`，梯度裁剪 `1.0` |
-| 步数 | 1,200 个优化器步，第一遍全量数据需要 957 步 |
-| 日志与权重 | 第 1 步和每 10 步记录 batch loss，每 100 步导出 LoRA |
+可用 `bash scripts/train.sh configs/train_magpie_full_b32.json 8 short` 和 `bash scripts/train.sh configs/train_magpie_full_b32.json 8 full` 分开启动。单独启动 `full` 时，需要已有阶段一的最终 LoRA。两个阶段分别输出到 `output/wan22-proxy-bridge-magpie-stage1-short-b32/` 和 `output/wan22-proxy-bridge-magpie-stage2-full-b32/`。顺序 launcher 在 `logs/` 下为两个阶段各写一份日志。每个阶段的第 1 步和之后每 10 步记录 batch loss，每 100 步导出 LoRA，结束时写 `last.safetensors`。
 
-多卡进程数、`micro_batch_size`、`gradient_accumulation_steps` 与 `global_batch_size` 要相互匹配。读取其他 shard 子集时，按所选数据更新 shard 清单及 `expected_pairs`。新实验可在配置里单独指定 `output_dir`。已保存的 `step-*.safetensors` 和 `last.safetensors` 是供推理使用的 LoRA 权重，训练状态如优化器和 RNG 未包含在导出文件中，无法从它们精确恢复中断时的更新轨迹。
+多卡进程数、`micro_batch_size`、`gradient_accumulation_steps` 与 `global_batch_size` 要相互匹配。使用其他数据时，同步更新 shard 清单、原视频总数 `expected_pairs` 和 `curriculum` 中的阶段设置。省略 stage 参数的 `scripts/train.sh` 保留原来的独立全量训练入口。LoRA 文件保存模型适配器，精确恢复训练所需的优化器及随机数状态需要另存。
 
 ## 4. 一步或两步渲染
 
@@ -80,7 +82,7 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
   --proxy /path/to/clip.condition.mp4 \
   --reference /path/to/clip.first_frame.png \
   --prompt "The camera tracks a small blue cart through a sunlit courtyard." \
-  --lora output/wan22-proxy-bridge-magpie-full-b32/step-000500.safetensors \
+  --lora output/wan22-proxy-bridge-magpie-stage2-full-b32/last.safetensors \
   --output rendered.mp4 \
   --steps 1
 ~~~
@@ -94,7 +96,8 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
 | `train_bridge.py` | VAE 与 UMT5 条件编码、bridge 损失、DDP 训练、LoRA 导出、预检与渲染 |
 | `solar_pairs.py` | shard 索引、完整片段解码、帧时间对齐、prompt 清洗 |
 | `configs/` | 全片实验默认配置、180 个 shard 路径 |
-| `scripts/train.sh` | 按配置启动单机 DDP |
+| `scripts/train_curriculum.sh` | 顺序启动阶段一和阶段二 |
+| `scripts/train.sh` | 启动指定阶段或独立全量训练的单机 DDP |
 | `examples/clip.json` | 自制数据元信息示例 |
 | `docs/` | 数学原理、数据约定和外部资产的目录布局 |
 

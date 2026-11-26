@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -17,15 +18,53 @@ from diffsynth.diffusion.training_module import DiffusionTrainingModule
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from diffsynth.utils.data import save_video
 
-from solar_pairs import SolarPairs, read_clip, read_ref
+from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
 
 
 def fix_reference(latent, reference):
     return torch.cat((reference, latent[:, :, 1:]), dim=2)
 
 
+def endpoint_loss(prediction, target, model_frames, frame_counts):
+    # The first latent is fixed, and the last latent covers up to four real frames.
+    error = (prediction[:, :, 1:] - target[:, :, 1:]).square()
+    full, last = error[:, :, :-1], error[:, :, -1:]
+    weights = error.new_tensor([(4 - (model_frames - count)) / 4 for count in frame_counts])
+    latent_axes = (1, 2, 3, 4)
+    numerator = full.sum(dim=latent_axes) + weights * last.sum(dim=latent_axes)
+    denominator = full[0].numel() + weights * last[0].numel()
+    return (numerator / denominator).mean()
+
+
+def load_config(path, stage=None):
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    if stage is None:
+        return cfg
+
+    curriculum = cfg.get("curriculum")
+    if curriculum is None:
+        raise ValueError("Training with --stage needs a curriculum in the config")
+    cfg.update(curriculum[stage])
+    cfg["stage"] = stage
+    if stage == "short":
+        cfg["segments_per_video"] = curriculum["segments_per_video"]
+    else:
+        cfg["init_lora"] = str(Path(curriculum["short"]["output_dir"]) / "last.safetensors")
+    return cfg
+
+
+def validate_video_shape(cfg):
+    if cfg["frames"] < 5 or cfg["frames"] % 4 != 1 or cfg["width"] % 32 or cfg["height"] % 32:
+        raise ValueError("Wan2.2 TI2V requires 4k+1 frames and spatial dimensions divisible by 32")
+    source = cfg.get("source_frames", cfg["frames"])
+    ranges = segment_ranges(source, cfg.get("segments_per_video", 1))
+    lengths = (end - start for start, end in ranges)
+    if any(length < 2 or not 0 <= cfg["frames"] - length <= 3 for length in lengths):
+        raise ValueError("Every clip needs at least two real frames and zero to three padded frames")
+
+
 class ProxyBridge(DiffusionTrainingModule):
-    def __init__(self, cfg, device):
+    def __init__(self, cfg, device, *, init_lora=None):
         super().__init__()
         root = Path(cfg["model_dir"])
         index = json.loads((root / "diffusion_pytorch_model.safetensors.index.json").read_text())
@@ -47,8 +86,9 @@ class ProxyBridge(DiffusionTrainingModule):
         )
         self.endpoint_probability = cfg["endpoint_probability"]
         self.bridge_sigma = cfg["bridge_sigma"]
-        self.source_frames = cfg.get("source_frames", cfg["frames"])
-        self.temporal_padding = cfg["frames"] - self.source_frames
+        self.model_frames = cfg["frames"]
+        if init_lora is not None:
+            self.restore_lora(init_lora)
 
     @torch.no_grad()
     def encode_batch(self, videos, *, pad_to_model=False):
@@ -56,7 +96,10 @@ class ProxyBridge(DiffusionTrainingModule):
         for frames in videos:
             if pad_to_model:
                 # Wan's causal VAE consumes one initial frame, then groups of four.
-                frames = frames + [frames[-1]] * self.temporal_padding
+                padding = self.model_frames - len(frames)
+                if not 0 <= padding <= 3:
+                    raise ValueError(f"Cannot pad {len(frames)} real frames to {self.model_frames} frames")
+                frames = frames + [frames[-1]] * padding
             prepared.append(self.pipe.preprocess_video(frames, device="cpu")[0])
         return self.pipe.vae.encode(prepared, device=self.pipe.device, tiled=False)
 
@@ -98,14 +141,8 @@ class ProxyBridge(DiffusionTrainingModule):
         if progress:
             state = self.interpolate(state, target, progress)
         prediction = self.endpoint(state, progress, reference, context, checkpoint)
-        prediction, target = prediction[:, :, 1:], target[:, :, 1:]
-        if not self.temporal_padding:
-            return torch.nn.functional.mse_loss(prediction, target)
-        # The last latent represents both original frames and repeated padding.
-        last_weight = (4 - self.temporal_padding) / 4
-        error = (prediction - target).square()
-        full, partial = error[:, :, :-1], error[:, :, -1:]
-        return (full.sum() + last_weight * partial.sum()) / (full.numel() + last_weight * partial.numel())
+        frame_counts = [len(pair["target"]) for pair in pairs]
+        return endpoint_loss(prediction, target, self.model_frames, frame_counts)
 
     def interpolate(self, source, target, progress):
         state = torch.lerp(source, target, progress)
@@ -115,7 +152,13 @@ class ProxyBridge(DiffusionTrainingModule):
     def export_lora(self, path):
         tensors = {key: param.detach().cpu().contiguous()
                    for key, param in self.pipe.dit.named_parameters() if param.requires_grad}
-        save_file(tensors, str(path))
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+        try:
+            save_file(tensors, str(temporary_path))
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     def restore_lora(self, path):
         expected = {key for key, param in self.pipe.dit.named_parameters() if param.requires_grad}
@@ -132,7 +175,7 @@ class ProxyBridge(DiffusionTrainingModule):
             midpoint = torch.lerp(source.float(), prediction, 0.5)
             prediction = self.endpoint(midpoint, 0.5, anchor, context)
         video = self.pipe.vae.decode(prediction.to(torch.bfloat16), device=self.pipe.device, tiled=False)
-        return self.pipe.vae_output_to_video(video[:, :, :self.source_frames])
+        return self.pipe.vae_output_to_video(video[:, :, :len(proxy)])
 
 
 def collate_pairs(rows):
@@ -143,9 +186,15 @@ def setup_data(cfg):
     data = SolarPairs(
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
+        segments=cfg.get("segments_per_video", 1),
     )
-    if "expected_pairs" in cfg and len(data) != cfg["expected_pairs"]:
-        raise ValueError(f"Expected {cfg['expected_pairs']} training pairs, found {len(data)}")
+    if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
+        raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
+    if cfg.get("stage"):
+        curriculum = cfg["curriculum"]
+        data.records = curriculum_records(
+            data.records, curriculum["short_source_pairs"], curriculum["split_seed"], cfg["stage"],
+        )
     return data
 
 
@@ -170,7 +219,7 @@ def training_loop(cfg):
         generator=torch.Generator().manual_seed(cfg["seed"]),
         persistent_workers=cfg["data_workers"] > 0,
     )
-    model = ProxyBridge(cfg, accelerator.device)
+    model = ProxyBridge(cfg, accelerator.device, init_lora=cfg.get("init_lora"))
     trainable = list(model.trainable_modules())
     optimizer = torch.optim.AdamW(trainable, lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
@@ -179,6 +228,13 @@ def training_loop(cfg):
     if accelerator.is_main_process:
         out.mkdir(parents=True, exist_ok=True)
         (out / "training_config.json").write_text(json.dumps(cfg, indent=2))
+        if cfg.get("stage"):
+            lengths = sorted({end - start for start, end in dataset.frame_ranges})
+            print(
+                f"Stage: {cfg['stage']}  Source pairs: {len(dataset.records)}  "
+                f"Training segment lengths: {lengths}  Initial LoRA: {cfg.get('init_lora', 'new')}",
+                flush=True,
+            )
         print(
             f"Source frames: {dataset.frames}  FPS: {dataset.fps}  "
             f"Source clip duration: {dataset.frames / dataset.fps:.3f}s  "
@@ -226,6 +282,8 @@ def training_loop(cfg):
                 break
         if steps >= cfg["max_steps"]:
             break
+    if cfg.get("stage") and steps != cfg["max_steps"]:
+        raise RuntimeError(f"Stage {cfg['stage']} ended at step {steps}, expected {cfg['max_steps']}")
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         accelerator.unwrap_model(model).export_lora(out / "last.safetensors")
@@ -236,8 +294,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/train_magpie_full_b32.json")
     sub = parser.add_subparsers(dest="mode", required=True)
-    sub.add_parser("train")
+    train = sub.add_parser("train")
     check = sub.add_parser("preflight")
+    for command in (train, check):
+        command.add_argument("--stage", choices=("short", "full"))
     check.add_argument("--sample", type=int, default=0)
     render = sub.add_parser("render")
     render.add_argument("--proxy", required=True)
@@ -247,19 +307,17 @@ def main():
     render.add_argument("--output", required=True)
     render.add_argument("--steps", type=int, choices=[1, 2], default=1)
     args = parser.parse_args()
-    cfg = json.loads(Path(args.config).read_text())
-    if (cfg["frames"] < 5 or cfg["frames"] % 4 != 1 or cfg["width"] % 32 or cfg["height"] % 32):
-        raise ValueError("Wan2.2 TI2V requires 4k+1 frames and spatial dimensions divisible by 32")
-    source_frames = cfg.get("source_frames", cfg["frames"])
-    if not 0 <= cfg["frames"] - source_frames <= 3:
-        raise ValueError("VAE input length must be the next 4k+1 length at or above the source length")
+    cfg = load_config(args.config, getattr(args, "stage", None))
+    validate_video_shape(cfg)
+    if args.mode in ("train", "preflight") and cfg.get("init_lora") and not Path(cfg["init_lora"]).is_file():
+        raise FileNotFoundError(f"Full stage needs the short-stage LoRA: {cfg['init_lora']}")
     if args.mode == "train":
         training_loop(cfg)
     elif args.mode == "preflight":
         set_seed(cfg["seed"])
         dataset = setup_data(cfg)
         sample = dataset[args.sample]
-        model = ProxyBridge(cfg, "cuda")
+        model = ProxyBridge(cfg, "cuda", init_lora=cfg.get("init_lora"))
         loss = model(sample, progress=0.0)
         if not (loss.requires_grad and torch.isfinite(loss).item()):
             raise RuntimeError("One-step loss must be finite and connected to the LoRA graph")
@@ -267,7 +325,8 @@ def main():
     else:
         size = (cfg["width"], cfg["height"])
         proxy, _ = read_clip(
-            args.proxy, source_frames, size, cfg["fps"], require_full_clip="source_frames" in cfg,
+            args.proxy, cfg.get("source_frames", cfg["frames"]), size, cfg["fps"],
+            require_full_clip="source_frames" in cfg,
         )
         reference = read_ref(args.reference, size)
         model = ProxyBridge(cfg, "cuda").eval()

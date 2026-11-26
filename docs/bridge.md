@@ -8,7 +8,12 @@ $$
 b=E(P), \qquad x=E(Y), \qquad a=E(I_0), \qquad c=T(p).
 $$
 
-前两个编码以完整片段为输入，首帧单独编码。Wan2.2 的因果 VAE 每段先编码一帧，再按 4 帧为一组处理。158 个真实帧补三个片尾复制帧成为 161 帧，得到 41 个时序 latent。使用 576×320 时，视频 latent 的空间大小为 36×20，Wan DiT 的空间 patch 为 2×2，对应每个视频 $41\times 18\times 10=7380$ 个 token。
+前两个编码以当前训练样本为输入，首帧单独编码。Wan2.2 的因果 VAE 每段先编码一帧，再按 4 帧为一组处理。
+
+- 阶段一将 31 或 32 个真实帧按需补到 33 帧，得到 9 个时序 latent。
+- 阶段二将 158 个真实帧补到 161 帧，得到 41 个时序 latent。
+
+两阶段都使用 576×320。视频 latent 的空间大小为 36×20，Wan DiT 的空间 patch 为 2×2，每个时序位置对应 180 个 token，因此每条训练样本分别包含 1,620 或 7,380 个 token。
 
 ## 2. Bridge 与端点回归
 
@@ -24,20 +29,21 @@ $$
 \hat x_s=A\bigl(u_s-(1-s)\,v_\theta(u_s,1000(1-s),c),a\bigr).
 $$
 
-训练目标是 RGB 端点的加权 MSE。对 41 个时间 latent 编号 $0,\dots,40$，$w_0=0$ 对应已固定的首帧，$w_{1:39}=1$，$w_{40}=1/4$ 对应末组的 1 个真实帧和 3 个填充帧。$d$ 是每个时间位置的单样本 latent 元素数。
+训练目标是按样本归一化的 RGB 端点 MSE。令每条视频的时序 latent 个数为 $M$，每个时序位置的元素数为 $d$。首帧权重 $w_{n,0}=0$，没有填充的后续位置权重为 1。末组权重是其中真实帧数除以 4。
 
 $$
-\mathcal L=\frac{\sum_{n=1}^{B}\sum_{i=0}^{40}w_i\lVert \hat x_{s,n,i}-x_{n,i}\rVert_2^2}
- {B\,d\sum_{i=0}^{40}w_i}.
+\mathcal L=\frac{1}{B}\sum_{n=1}^{B}
+ \frac{\sum_{i=1}^{M-1}w_{n,i}\lVert \hat x_{s,n,i}-x_{n,i}\rVert_2^2}
+ {d\sum_{i=1}^{M-1}w_{n,i}}.
 $$
 
-加权发生在时序 latent 上。末组的真实帧与复制帧共同编码，因此使用一个共享的末组权重。
+在第一阶段，31 帧和 32 帧的样本末组权重分别是 $1/2$ 和 $3/4$。第二阶段的样本末组权重是 $1/4$。真实帧与末尾复制帧共同编码，因此加权发生在 latent 时间组上。
 
 ## 3. LoRA 与训练
 
 冻结 DiT 的原始权重、VAE 和 UMT5。DiT 的 attention 投影以及两个 FFN 线性层使用 rank-32 LoRA。对被适配的线性层可以写成 $W_{\mathrm{eff}}=W+\tfrac{\alpha}{r}BA$，其中 LoRA 隐空间秩为 $r=32$。FFN 的 `ffn.0` 和 `ffn.2` 负责同一次 DiT 前向里的通道变换，和 attention 一起决定速度场输出。
 
-每个 rank 处理 4 条视频，8 个 rank 同步 LoRA 梯度，每次更新的全局 batch 为 32。训练在 backward 中使用 DiT gradient checkpointing。Accelerate 的等长分片使第一遍数据的尾批也参与训练，最后一个全局 batch 可能复用前面的样本来补齐。记录的 `bridge_loss` 是该优化器步的跨 rank 平均值。每 100 步导出的文件只含 LoRA 参数，`training_config.json` 保存该次运行的配置。
+两个阶段各自创建 AdamW。阶段二用阶段一最终导出的 LoRA 初始化。每个 rank 处理 4 条视频，8 个 rank 同步 LoRA 梯度，每次更新的全局 batch 为 32。训练在 backward 中使用 DiT gradient checkpointing。Accelerate 的等长分片使第一遍数据的尾批也参与训练，最后一个全局 batch 可能复用前面的样本来补齐。记录的 `bridge_loss` 是该优化器步的跨 rank 平均值。每 100 步导出的文件只含 LoRA 参数，`training_config.json` 保存该次运行的配置。
 
 ## 4. 一步与两步推理
 

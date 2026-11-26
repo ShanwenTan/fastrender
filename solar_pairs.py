@@ -1,5 +1,6 @@
 """Frame-aligned Magpie pairs from the SolarRenderer WebDataset shards."""
 
+import hashlib
 import io
 import json
 import re
@@ -21,19 +22,57 @@ def clean_prompt(value):
     return " ".join(text.split())
 
 
-def read_clip(source, num_frames, size, fps, *, require_full_clip=False):
+def segment_ranges(num_frames, segments):
+    if not 1 <= segments <= num_frames:
+        raise ValueError("The number of segments must be between 1 and the number of frames")
+    # Round equal-time boundaries to the nearest frame, without gaps or overlaps.
+    boundaries = [(i * num_frames + segments // 2) // segments for i in range(segments + 1)]
+    return tuple(zip(boundaries[:-1], boundaries[1:]))
+
+
+def curriculum_records(records, short_source_pairs, split_seed, stage):
+    if not 0 < short_source_pairs < len(records):
+        raise ValueError("The short and full stages must both have source videos")
+    keys = {key for _, key, _ in records}
+    if len(keys) != len(records):
+        raise ValueError("Curriculum splitting needs unique original video IDs across shards")
+
+    def partition_order(record):
+        key = record[1]
+        return hashlib.sha256(f"{split_seed}:{key}".encode("utf-8")).digest(), key
+
+    ordered = sorted(records, key=partition_order)
+    if stage == "short":
+        return ordered[:short_source_pairs]
+    if stage == "full":
+        return ordered[short_source_pairs:]
+    raise ValueError(f"Unknown curriculum stage: {stage}")
+
+
+def read_clip(source, num_frames, size, fps, *, require_full_clip=False, frame_range=None):
+    start, end = frame_range if frame_range is not None else (0, num_frames)
+    if not 0 <= start < end <= num_frames:
+        raise ValueError(f"Invalid frame range [{start}, {end}) for {num_frames} source frames")
+    read_to_end = require_full_clip and end == num_frames
     with av.open(source) as container:
         stream = container.streams.video[0]
         if not stream.average_rate or abs(float(stream.average_rate) - fps) > 0.05:
             raise ValueError(f"Expected {fps} FPS, got {stream.average_rate}")
         frames, stamps = [], []
-        for frame in container.decode(stream):
-            frames.append(ImageOps.fit(frame.to_image().convert("RGB"), size, Image.Resampling.BICUBIC))
-            stamps.append(frame.time)
-            if not require_full_clip and len(frames) == num_frames:
+        decoded = 0
+        for index, frame in enumerate(container.decode(stream)):
+            decoded = index + 1
+            if index >= num_frames:
                 break
-    if len(frames) != num_frames:
-        raise ValueError(f"Expected {num_frames} decoded frames, got {len(frames)}")
+            if index >= start:
+                frames.append(ImageOps.fit(frame.to_image().convert("RGB"), size, Image.Resampling.BICUBIC))
+                stamps.append(frame.time)
+            if not read_to_end and decoded == end:
+                break
+    if read_to_end and decoded != num_frames:
+        raise ValueError(f"Expected exactly {num_frames} decoded frames, got {decoded}")
+    if len(frames) != end - start:
+        raise ValueError(f"Expected {end - start} frames in [{start}, {end}), got {len(frames)}")
     return frames, stamps
 
 
@@ -43,9 +82,10 @@ def read_ref(source, size):
 
 
 class SolarPairs(Dataset):
-    def __init__(self, root, selected, frames, width, height, fps, *, require_full_clip=False):
+    def __init__(self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1):
         self.root = Path(root)
         self.frames = frames
+        self.frame_ranges = segment_ranges(frames, segments)
         self.size = (width, height)
         self.fps = fps
         self.require_full_clip = require_full_clip
@@ -76,10 +116,12 @@ class SolarPairs(Dataset):
             raise ValueError("No complete Magpie pairs with prompts in the selected shards")
 
     def __len__(self):
-        return len(self.records)
+        return len(self.records) * len(self.frame_ranges)
 
     def __getitem__(self, index):
-        shard, key, prompt = self.records[index]
+        record_index, segment = divmod(index, len(self.frame_ranges))
+        shard, key, prompt = self.records[record_index]
+        start, end = self.frame_ranges[segment]
         with shard.open("rb") as archive:
             def member(suffix):
                 info = self.members[shard][f"{key}.{suffix}"]
@@ -88,13 +130,14 @@ class SolarPairs(Dataset):
 
             proxy, proxy_time = read_clip(
                 member("condition.mp4"), self.frames, self.size, self.fps,
-                require_full_clip=self.require_full_clip,
+                require_full_clip=self.require_full_clip, frame_range=(start, end),
             )
             target, target_time = read_clip(
                 member("render.mp4"), self.frames, self.size, self.fps,
-                require_full_clip=self.require_full_clip,
+                require_full_clip=self.require_full_clip, frame_range=(start, end),
             )
-            ref = read_ref(member("first_frame.png"), self.size)
+            ref = read_ref(member("first_frame.png"), self.size) if start == 0 else target[0]
+        sample_id = f"{key}[{start}:{end}]" if len(self.frame_ranges) > 1 else key
         if any(t is None or u is None or abs(t-u) > 0.5/self.fps for t, u in zip(proxy_time, target_time)):
-            raise ValueError(f"Video timestamps do not align for {key}")
-        return {"id": key, "proxy": proxy, "target": target, "reference": ref, "prompt": prompt}
+            raise ValueError(f"Video timestamps do not align for {sample_id}")
+        return {"id": sample_id, "proxy": proxy, "target": target, "reference": ref, "prompt": prompt}
