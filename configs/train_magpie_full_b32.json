@@ -9,7 +9,7 @@
   "fps": 24,
   "endpoint_probability": 0.75,
   "bridge_sigma": 0.005,
-  "lora_rank": 32,
+  "lora_rank": 125,
   "lora_targets": [
     "q",
     "k",

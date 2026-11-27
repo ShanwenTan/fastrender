@@ -52,7 +52,7 @@ python -m pip install -r requirements.txt
 | 起始权重 | 原始 Wan2.2 + 新建 LoRA | 原始 Wan2.2 + 阶段一的 `last.safetensors` |
 | 优化器步数 | 1,500 步，正好覆盖全部切片一次 | 1,200 步，第一遍全量数据需要 657 步 |
 
-两个阶段都使用 576×320、24 FPS，8 卡 × 每卡 4 条 × 累积 1 次 = 全局 batch 32。DiT 的 `q`、`k`、`v`、`o`、`ffn.0`、`ffn.2` 使用 rank-32 LoRA。优化器使用 BF16 混合精度和 FP32 LoRA 权重，AdamW 的学习率为 `1e-4`，weight decay 为 `0.01`，梯度裁剪为 `1.0`。阶段二载入阶段一的 LoRA，并新建 AdamW。
+两个阶段都使用 576×320、24 FPS，8 卡 × 每卡 4 条 × 累积 1 次 = 全局 batch 32。DiT 的 `q`、`k`、`v`、`o`、`ffn.0`、`ffn.2` 使用 rank-125 LoRA，共 314,880,000 个可训练参数，占 Wan DiT 主干的 6.2979%。优化器使用 BF16 混合精度和 FP32 LoRA 权重，AdamW 的学习率为 `1e-4`，weight decay 为 `0.01`，梯度裁剪为 `1.0`。阶段二载入阶段一的 LoRA，并新建 AdamW。
 
 在 `llm-w` 环境中，可先在单卡上检查短片阶段的一个样本。`preflight` 只做一次前向，优化器步数为零。
 

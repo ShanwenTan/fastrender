@@ -41,7 +41,7 @@ $$
 
 ## 3. LoRA 与训练
 
-冻结 DiT 的原始权重、VAE 和 UMT5。DiT 的 attention 投影以及两个 FFN 线性层使用 rank-32 LoRA。对被适配的线性层可以写成 $W_{\mathrm{eff}}=W+\tfrac{\alpha}{r}BA$，其中 LoRA 隐空间秩为 $r=32$。FFN 的 `ffn.0` 和 `ffn.2` 负责同一次 DiT 前向里的通道变换，和 attention 一起决定速度场输出。
+冻结 DiT 的原始权重、VAE 和 UMT5。DiT 的 attention 投影以及两个 FFN 线性层使用 rank-125 LoRA。对被适配的线性层可以写成 $W_{\mathrm{eff}}=W+\tfrac{\alpha}{r}BA$，其中 LoRA 隐空间秩为 $r=125$。FFN 的 `ffn.0` 和 `ffn.2` 负责同一次 DiT 前向里的通道变换，和 attention 一起决定速度场输出。
 
 两个阶段各自创建 AdamW。阶段二用阶段一最终导出的 LoRA 初始化。每个 rank 处理 4 条视频，8 个 rank 同步 LoRA 梯度，每次更新的全局 batch 为 32。训练在 backward 中使用 DiT gradient checkpointing。Accelerate 的等长分片使第一遍数据的尾批也参与训练，最后一个全局 batch 可能复用前面的样本来补齐。记录的 `bridge_loss` 是该优化器步的跨 rank 平均值。每 100 步导出的文件只含 LoRA 参数，`training_config.json` 保存该次运行的配置。
 
