@@ -81,8 +81,19 @@ def read_ref(source, size):
         return ImageOps.fit(image.convert("RGB"), size, Image.Resampling.BICUBIC)
 
 
+def paired_entries(members):
+    for entry in members.values():
+        if entry.name.endswith(".json"):
+            key = entry.name[:-5]
+            required = ("condition.mp4", "render.mp4", "first_frame.png")
+            if all(f"{key}.{suffix}" in members for suffix in required):
+                yield key, entry
+
+
 class SolarPairs(Dataset):
-    def __init__(self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1):
+    def __init__(
+        self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1, prompts=None,
+    ):
         self.root = Path(root)
         self.frames = frames
         self.frame_ranges = segment_ranges(frames, segments)
@@ -99,16 +110,15 @@ class SolarPairs(Dataset):
                 continue
             with tarfile.open(shard, "r:") as archive:
                 members = {entry.name: entry for entry in archive if entry.isfile()}
-                for entry in members.values():
-                    if not entry.name.endswith(".json"):
-                        continue
-                    key = entry.name[:-5]
-                    required = ("condition.mp4", "render.mp4", "first_frame.png")
-                    if any(f"{key}.{suffix}" not in members for suffix in required):
-                        continue
-                    with archive.extractfile(entry) as contents:
-                        metadata = json.load(contents)
-                    prompt = clean_prompt(metadata.get("prompt"))
+                for key, entry in paired_entries(members):
+                    if prompts is None:
+                        with archive.extractfile(entry) as contents:
+                            metadata = json.load(contents)
+                        prompt = clean_prompt(metadata.get("prompt"))
+                    else:
+                        if key not in prompts:
+                            raise ValueError(f"Missing rewritten prompt for {key} in {shard.name}")
+                        prompt = prompts[key]
                     if prompt:
                         self.records.append((shard, key, prompt))
             self.members[shard] = members

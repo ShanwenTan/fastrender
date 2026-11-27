@@ -1,7 +1,8 @@
 {
   "model_dir": "models/Wan2.2-TI2V-5B",
-  "dataset_dir": "data/SolarRenderer-Data",
+  "dataset_dir": "data/FastRender",
   "selected_shards": "configs/magpie_all_shards.json",
+  "prompt_index": "data/FastRender/magpie_prompts.jsonl",
   "output_dir": "output/wan22-proxy-bridge-magpie-full-b32",
   "width": 576,
   "height": 320,

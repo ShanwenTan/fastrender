@@ -24,13 +24,19 @@ models/Wan2.2-TI2V-5B/
 本实验从 [SolarRenderer-Data](https://huggingface.co/datasets/Enderfga/SolarRenderer-Data) 的 Magpie 子集取样，数据版本记录为 `607df0191a6b928694a4abb226e262a279105f3b`。原运行通过 [GitCode 数据镜像](https://gitcode.com/hf_mirrors/Enderfga/SolarRenderer-Data) 获取完整原始 tar。选择下载源后，把分片放在同样的相对路径下。配置引用的 [shard 清单](../configs/magpie_all_shards.json) 是相对于 `dataset_dir` 的路径数组。
 
 ~~~text
-data/SolarRenderer-Data/
-└── train/magpie/
-    ├── magpie-00000.tar
-    ├── magpie-00001.tar
-    ├── …
-    └── magpie-00179.tar
+data/
+├── SolarRenderer-Data/
+│   └── train/magpie/
+│       ├── magpie-00000.tar
+│       ├── …
+│       └── magpie-00179.tar
+└── FastRender/
+    ├── magpie_prompts.jsonl
+    └── train/
+        └── magpie -> ../../SolarRenderer-Data/train/magpie
 ~~~
+
+`data/FastRender/` 是默认 `dataset_dir`。其中 `magpie_prompts.jsonl` 是 `prompt_rewrite.py` 生成的文本索引，首行记录 token 统计，每条记录以原视频 ID 关联 tar 中的媒体。`train/magpie` 的相对目录链接让原格式的 shard 清单直接可用。首次准备时按 [README](../README.md#生成-fastrender-的-prompt-索引) 建立链接并生成索引。
 
 每个 shard 是可随机 seek 的普通 tar。同一样本的四个成员使用相同路径前缀，即样本 ID。允许 tar 内部有目录前缀。如下所示。
 
@@ -46,7 +52,7 @@ scene_example_000001.json
 | `*.condition.mp4` | `proxy` | 结构代理视频，RGB 编码的灰盒画面也适用 |
 | `*.render.mp4` | `target` | 与代理视频逐帧对应的 RGB 标签 |
 | `*.first_frame.png` | `reference` | 对齐监督视频第一帧的 RGB 条件图 |
-| `*.json` | `prompt` | UTF-8 JSON，必需的 `prompt` 是非空字符串，其他元字段可保留 |
+| `*.json` | `prompt` | 原始 UTF-8 标注，供改写脚本读取。训练以原视频 ID 加载独立索引中的 prompt |
 
 [元信息示例](../examples/clip.json) 只展示格式。载入后的训练行是 `{"id": key, "proxy": list[PIL.Image], "target": list[PIL.Image], "reference": PIL.Image, "prompt": str}`。一张卡的 DataLoader 把 4 行组成一个 tuple，再送入 VAE 和文本 encoder。损失由预测的 RGB latent 和对应的真值 latent 计算。
 

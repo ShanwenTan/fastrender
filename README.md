@@ -34,10 +34,27 @@ python -m pip install -r requirements.txt
 | --- | --- | --- |
 | Wan2.2-TI2V-5B 原始权重、VAE、UMT5 和 tokenizer | `models/Wan2.2-TI2V-5B/` | [ModelScope](https://modelscope.cn/models/Wan-AI/Wan2.2-TI2V-5B) |
 | SolarRenderer 的 Magpie 分片 | `data/SolarRenderer-Data/train/magpie/` | [数据卡](https://huggingface.co/datasets/Enderfga/SolarRenderer-Data) · [GitCode 镜像](https://gitcode.com/hf_mirrors/Enderfga/SolarRenderer-Data) |
+| FastRender 重构训练集 | `data/FastRender/` | 重写后的 prompt 索引与原始 Magpie 分片的目录链接 |
 | 有序 shard 清单 | `configs/magpie_all_shards.json` | 已随代码提供 |
 | 训练导出的 LoRA | `output/wan22-proxy-bridge-magpie-stage{1,2}-*/` | 本地训练生成 |
 
 数据使用 Magpie 原始 WebDataset `.tar`。仓库清单固定 `magpie-00000.tar` 到 `magpie-00179.tar` 的顺序。模型文件名、数据版本、四件套格式和自制代理视频要求见[数据文档](docs/data.md)。模型与数据由使用者按各自上游条款获取。配置的 `model_dir`、`dataset_dir`、`selected_shards`、`output_dir` 均可指向绝对路径。相对路径以仓库根目录为基准运行。
+
+### 生成 FastRender 的 prompt 索引
+
+首次在 Linux 上准备数据时，将原始 Magpie tar 放到上表的来源目录，然后建立训练入口。
+
+~~~bash
+mkdir -p data/FastRender/train
+ln -sT ../../SolarRenderer-Data/train/magpie data/FastRender/train/magpie
+python prompt_rewrite.py --config configs/train_magpie_full_b32.json
+~~~
+
+`dataset_dir` 指向 `data/FastRender/`，其中 `train/magpie` 链接到原始分片。脚本通过该链接读取 Magpie tar 中的原始标注，CPU 上生成 `data/FastRender/magpie_prompts.jsonl`，路径可用 `prompt_index` 配置。首行是原始和重写文本的 UMT5 token 统计，后续每行对应一条原视频 ID、角色改写后的 prompt 和 token 数。两个训练阶段共用同一份索引，短片继续沿用所在原视频的描述。
+
+改写从摘要和视觉细节中提取目标描述，按原样本的参考组合解析媒体编号，用代理和 RGB 首帧的职责替代 H3 固定模板，移除独立的声音和音乐段落。去重只处理摘要和详细描述间完全重复的句子。训练按 ID 读取新索引，出现缺失时报告具体样本。
+
+训练和渲染均以完整 token 化为准，关闭截断。索引内最长 token 数只作为共同的 padding 下限。传入更长文本时会自动扩大序列。填充 token 在 UMT5 后清零。默认配置下，渲染也读取索引首行以采用相同的 padding 下限。新的推理 prompt 可直接用自然语言描述代理约束、首帧外观和目标 RGB 效果。
 
 ## 3. 两阶段训练
 
@@ -94,7 +111,8 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
 | 路径 | 内容 |
 | --- | --- |
 | `train_bridge.py` | VAE 与 UMT5 条件编码、bridge 损失、DDP 训练、LoRA 导出、预检与渲染 |
-| `solar_pairs.py` | shard 索引、完整片段解码、帧时间对齐、prompt 清洗 |
+| `solar_pairs.py` | shard 索引、完整片段解码、帧时间对齐和 prompt 读取 |
+| `prompt_rewrite.py` | 角色改写、文本索引和无截断 token 化 |
 | `configs/` | 全片实验默认配置、180 个 shard 路径 |
 | `scripts/train_curriculum.sh` | 顺序启动阶段一和阶段二 |
 | `scripts/train.sh` | 启动指定阶段或独立全量训练的单机 DDP |

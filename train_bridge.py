@@ -18,6 +18,7 @@ from diffsynth.diffusion.training_module import DiffusionTrainingModule
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from diffsynth.utils.data import save_video
 
+from prompt_rewrite import read_prompt_index, tokenize_prompt_batch
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
 
 
@@ -66,6 +67,11 @@ def validate_video_shape(cfg):
 class ProxyBridge(DiffusionTrainingModule):
     def __init__(self, cfg, device, *, init_lora=None):
         super().__init__()
+        if cfg.get("prompt_index"):
+            header = read_prompt_index(cfg["prompt_index"], header_only=True)
+            self.prompt_padding_floor = header["rewritten"]["max_tokens"]
+        else:
+            self.prompt_padding_floor = 512
         root = Path(cfg["model_dir"])
         index = json.loads((root / "diffusion_pytorch_model.safetensors.index.json").read_text())
         shards = sorted(set(index["weight_map"].values()))
@@ -107,7 +113,7 @@ class ProxyBridge(DiffusionTrainingModule):
     def conditions(self, proxies, references, prompts):
         proxy = self.encode_batch(proxies, pad_to_model=True)
         reference = self.encode_batch(([frame] for frame in references))
-        ids, mask = self.pipe.tokenizer(list(prompts), return_mask=True, add_special_tokens=True)
+        ids, mask = tokenize_prompt_batch(self.pipe.tokenizer, prompts, self.prompt_padding_floor)
         ids, mask = ids.to(self.pipe.device), mask.to(self.pipe.device)
         context = self.pipe.text_encoder(ids, mask)
         context = context.masked_fill(~mask.bool().unsqueeze(-1), 0)
@@ -183,10 +189,11 @@ def collate_pairs(rows):
 
 
 def setup_data(cfg):
+    prompts = read_prompt_index(cfg["prompt_index"]) if cfg.get("prompt_index") else None
     data = SolarPairs(
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
-        segments=cfg.get("segments_per_video", 1),
+        segments=cfg.get("segments_per_video", 1), prompts=prompts,
     )
     if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
         raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
