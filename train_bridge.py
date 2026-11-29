@@ -18,7 +18,8 @@ from diffsynth.diffusion.training_module import DiffusionTrainingModule
 from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from diffsynth.utils.data import save_video
 
-from prompt_rewrite import read_prompt_index, tokenize_prompt_batch
+from prompt_rewrite import format_proxy_prompt, read_prompt_index, tokenize_prompt_batch
+from proxy_types import PROXY_TYPES
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
 from validation import load_validation_cases, save_validation_videos
 
@@ -136,7 +137,7 @@ class ProxyBridge(DiffusionTrainingModule):
         source, reference, context = self.conditions(
             [pair["proxy"] for pair in pairs],
             [pair["reference"] for pair in pairs],
-            [pair["prompt"] for pair in pairs],
+            [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
             model_frames=self.model_frames,
         )
         target = self.encode_batch(
@@ -178,11 +179,11 @@ class ProxyBridge(DiffusionTrainingModule):
         self.pipe.dit.load_state_dict(tensors, strict=False)
 
     @torch.no_grad()
-    def render(self, proxy, reference, prompt, steps):
+    def render(self, proxy, reference, prompt, steps, *, proxy_type=None):
         # Validation uses the full held-out clip, including during short-window training.
         render_frames = 1 + 4 * ((len(proxy) - 1 + 3) // 4)
         source, anchor, context = self.conditions(
-            [proxy], [reference], [prompt], model_frames=render_frames,
+            [proxy], [reference], [format_proxy_prompt(prompt, proxy_type)], model_frames=render_frames,
         )
         prediction = self.endpoint(source, 0.0, anchor, context)
         if steps == 2:
@@ -201,7 +202,7 @@ def setup_data(cfg):
     data = SolarPairs(
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
-        segments=cfg.get("segments_per_video", 1), prompts=prompts,
+        segments=cfg.get("segments_per_video", 1), prompts=prompts, typed_proxies=cfg.get("typed_proxies", False),
     )
     if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
         raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
@@ -323,6 +324,7 @@ def main():
     check.add_argument("--sample", type=int, default=0)
     render = sub.add_parser("render")
     render.add_argument("--proxy", required=True)
+    render.add_argument("--proxy-type", choices=tuple(PROXY_TYPES), help="Prefix the prompt with this proxy's type and guidance")
     render.add_argument("--reference", required=True)
     render.add_argument("--prompt", required=True)
     render.add_argument("--lora", required=True)
@@ -348,12 +350,12 @@ def main():
         size = (cfg["width"], cfg["height"])
         proxy, _ = read_clip(
             args.proxy, cfg.get("source_frames", cfg["frames"]), size, cfg["fps"],
-            require_full_clip="source_frames" in cfg,
+            require_full_clip="source_frames" in cfg, proxy_type=args.proxy_type,
         )
         reference = read_ref(args.reference, size)
         model = ProxyBridge(cfg, "cuda").eval()
         model.restore_lora(args.lora)
-        frames = model.render(proxy, reference, args.prompt, args.steps)
+        frames = model.render(proxy, reference, args.prompt, args.steps, proxy_type=args.proxy_type)
         save_video(frames, args.output, fps=cfg["fps"], quality=5)
 
 

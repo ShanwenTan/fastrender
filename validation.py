@@ -12,7 +12,8 @@ from urllib.request import Request, urlopen
 
 from diffsynth.utils.data import save_video
 
-from prompt_rewrite import rewrite_prompt
+from prompt_rewrite import format_proxy_prompt, rewrite_prompt
+from proxy_types import validate_proxy_type
 from solar_pairs import read_clip, read_ref
 
 
@@ -27,6 +28,7 @@ def load_validation_cases(settings):
     if not settings:
         return []
     root = Path(settings["data_dir"]).resolve()
+    proxy_types = settings.get("proxy_types", {})
     cases = []
     for case_id in settings["cases"]:
         folder = root / case_id
@@ -37,7 +39,8 @@ def load_validation_cases(settings):
         prompt = prompt_path.read_text(encoding="utf-8").strip()
         if not prompt:
             raise ValueError(f"Empty validation prompt: {prompt_path}")
-        cases.append((case_id, folder, prompt))
+        proxy_type = validate_proxy_type(proxy_types[case_id]) if case_id in proxy_types else None
+        cases.append((case_id, folder, prompt, proxy_type))
     return cases
 
 
@@ -54,23 +57,27 @@ def save_validation_videos(model, cfg, cases, output_dir, step):
         with tempfile.TemporaryDirectory(prefix=".render-", dir=out) as tmp:
             scratch = Path(tmp)
             rows = []
-            for case_id, folder, prompt in cases:
+            for case_number, (case_id, folder, prompt, proxy_type) in enumerate(cases, 1):
                 proxy, _ = read_clip(
                     str(folder / "condition.mp4"), frame_count, size, fps, require_full_clip=True,
+                    proxy_type=proxy_type,
                 )
                 reference = read_ref(folder / "first_frame.png", size)
-                frames = model.render(proxy, reference, prompt, steps=1)
+                frames = model.render(proxy, reference, prompt, steps=1, proxy_type=proxy_type)
                 if len(frames) != frame_count:
                     raise ValueError(f"{case_id}: expected {frame_count} generated frames, got {len(frames)}")
-                name = f"{folder.name}.mp4"
+                name = f"{case_number:02d}-{folder.name}.mp4" if proxy_type is not None else f"{folder.name}.mp4"
                 save_video(frames, str(scratch / name), fps=fps, quality=5)
-                rows.append({
+                row = {
                     "id": case_id, "generated": name,
                     "proxy": str(folder / "condition.mp4"),
                     "first_frame": str(folder / "first_frame.png"),
-                    "prompt_file": str(folder / "prompt.txt"), "prompt": prompt,
+                    "prompt_file": str(folder / "prompt.txt"), "prompt": format_proxy_prompt(prompt, proxy_type),
                     "rgb_target": str(folder / "render.mp4"),
-                })
+                }
+                if proxy_type is not None:
+                    row["proxy_type"] = proxy_type
+                rows.append(row)
             metadata = {
                 "optimizer_step": step,
                 "lora": str((output_dir / f"step-{step:06d}.safetensors").resolve()),

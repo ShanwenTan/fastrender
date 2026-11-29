@@ -9,6 +9,7 @@ from pathlib import Path
 
 import torch.nn.functional as F
 
+from proxy_types import PROXY_TYPES, validate_proxy_type
 from solar_pairs import paired_entries
 
 
@@ -42,6 +43,15 @@ ROLE_MAP = {
     "text only": (),
 }
 VISUAL_SECTIONS = {"summary", "detailed_description", "integrated_multimodal_description"}
+
+
+def format_proxy_prompt(prompt, proxy_type=None):
+    if proxy_type is None:
+        return prompt
+    label, instruction = PROXY_TYPES[validate_proxy_type(proxy_type)]
+    # Rewritten Magpie prompts already carry generic guidance about full geometry.
+    description = prompt.removeprefix(ROLE_GUIDANCE).lstrip()
+    return f"Reference modality: {label} video. {instruction} {description}".rstrip()
 
 
 def rewrite_prompt(raw, training_input):

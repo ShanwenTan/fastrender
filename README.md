@@ -118,6 +118,8 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
 
 `--steps 2` 会用第一次预测与代理 latent 的中点再跑一次 DiT。一次或两次均按相同的模型和数据配置加载。
 
+显式指定 `--proxy-type` 可选择 `graybox`（白模或灰模）、`semantic`、`depth` 或 `coarse_mesh`。输入仍是一段代理视频、一张 RGB 首帧和原始 prompt。程序会给 prompt 添加类型标签和对应的固定说明，省略参数则沿用原始 prompt。现有 Magpie 权重来自灰模训练，其他类型需要新的配对监督。[代理格式与混合训练](docs/data.md#代理类型与混合训练)
+
 ## 项目文件
 
 | 路径 | 内容 |
@@ -125,6 +127,7 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
 | `train_bridge.py` | VAE 与 UMT5 条件编码、bridge 损失、DDP 训练、LoRA 导出、预检与渲染 |
 | `solar_pairs.py` | shard 索引、完整片段解码、帧时间对齐和 prompt 读取 |
 | `prompt_rewrite.py` | 角色改写、文本索引和无截断 token 化 |
+| `proxy_types.py` | 四种代理类型的标签与固定说明 |
 | `configs/` | 全片实验默认配置、180 个 shard 路径 |
 | `scripts/train_curriculum.sh` | 顺序启动阶段一和阶段二 |
 | `scripts/train.sh` | 启动指定阶段或独立全量训练的单机 DDP |

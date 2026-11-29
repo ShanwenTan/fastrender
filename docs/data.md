@@ -49,12 +49,27 @@ scene_example_000001.json
 
 | tar 成员 | 训练字段 | 含义 |
 | --- | --- | --- |
-| `*.condition.mp4` | `proxy` | 结构代理视频，RGB 编码的灰盒画面也适用 |
+| `*.condition.mp4` | `proxy` | 已渲成普通三通道视频的结构代理 |
 | `*.render.mp4` | `target` | 与代理视频逐帧对应的 RGB 标签 |
 | `*.first_frame.png` | `reference` | 对齐监督视频第一帧的 RGB 条件图 |
-| `*.json` | `prompt` | 原始 UTF-8 标注，供改写脚本读取。训练以原视频 ID 加载独立索引中的 prompt |
+| `*.json` | `prompt`, `proxy_type` | UTF-8 标注与可选代理类型。配置 `prompt_index` 时，正文按原视频 ID 从索引读取 |
 
 [元信息示例](../examples/clip.json) 只展示格式。载入后的训练行是 `{"id": key, "proxy": list[PIL.Image], "target": list[PIL.Image], "reference": PIL.Image, "prompt": str}`。一张卡的 DataLoader 把 4 行组成一个 tuple，再送入 VAE 和文本 encoder。损失由预测的 RGB latent 和对应的真值 latent 计算。
+
+## 代理类型与混合训练
+
+四种类型使用同一个 MP4 输入、Wan VAE 和 bridge。标签以及一句保留规则会与正文拼接为同一条 prompt。
+
+| `proxy_type` | `condition.mp4` 的内容 | 数据要求 |
+| --- | --- | --- |
+| `graybox` | 使用简单材质的白模或灰模渲染 | 保持逐帧相机、场景大形状和人物运动对齐 |
+| `semantic` | 用固定调色板表示逐像素类别的视频 | 同一类别跨片段和帧使用同一颜色，尽量保留导出时的类别边界。加载使用最近邻缩放 |
+| `depth` | 用固定映射把相机可见表面的深度编码成的可视视频 | 同一训练集统一深度方向、映射、尺度和无效像素约定。准备数据时将原始浮点深度转换为视频 |
+| `coarse_mesh` | 简化网格按目标相机逐帧渲染的视频 | 保持网格、相机和可见物体的动画对齐。准备数据时将网格渲成视频 |
+
+现有 Magpie 配置走原有流程。混合训练时，在训练 JSON 配置中设置 `"typed_proxies": true`，并在每个 tar 样本的 `*.json` 里声明 `"proxy_type": "semantic"` 等字段。开启后，缺失该字段的旧样本按 `graybox` 处理。两阶段切片会继承原视频类型。配置 `prompt_index` 时，索引需要覆盖所选的每个样本 ID，类型仍从 tar 元数据读取。自制数据也可省略 `prompt_index`，直接使用元数据中的正文。标签在编码前添加，原索引可继续保存正文。
+
+推理使用对应的 `--proxy-type`。自备有类型的验证媒体时，可在 `validation.proxy_types` 中按 case ID 声明类型，例如 `{"semantic/scene01": "semantic"}`。验证索引会记录该类型和送入模型的完整 prompt。`validation.py` 的下载流程仍用于官方 Magpie 验证集。
 
 ## 两阶段如何切分
 
