@@ -24,7 +24,7 @@ SOURCES = ("https://hf-mirror.com", "https://huggingface.co")
 MEDIA_NAMES = ("condition.mp4", "first_frame.png", "render.mp4")
 
 
-def load_validation_cases(settings):
+def load_validation_cases(settings, *, default_proxy_type=None):
     if not settings:
         return []
     root = Path(settings["data_dir"]).resolve()
@@ -39,7 +39,7 @@ def load_validation_cases(settings):
         prompt = prompt_path.read_text(encoding="utf-8").strip()
         if not prompt:
             raise ValueError(f"Empty validation prompt: {prompt_path}")
-        proxy_type = validate_proxy_type(proxy_types[case_id]) if case_id in proxy_types else None
+        proxy_type = validate_proxy_type(proxy_types[case_id]) if case_id in proxy_types else default_proxy_type
         cases.append((case_id, folder, prompt, proxy_type))
     return cases
 
@@ -66,7 +66,9 @@ def save_validation_videos(model, cfg, cases, output_dir, step):
                 frames = model.render(proxy, reference, prompt, steps=1, proxy_type=proxy_type)
                 if len(frames) != frame_count:
                     raise ValueError(f"{case_id}: expected {frame_count} generated frames, got {len(frames)}")
-                name = f"{case_number:02d}-{folder.name}.mp4" if proxy_type is not None else f"{folder.name}.mp4"
+                name = f"{folder.name}.mp4"
+                if proxy_type is not None and proxy_type != cfg.get("default_proxy_type"):
+                    name = f"{case_number:02d}-{name}"
                 save_video(frames, str(scratch / name), fps=fps, quality=5)
                 row = {
                     "id": case_id, "generated": name,

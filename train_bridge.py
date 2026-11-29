@@ -19,7 +19,7 @@ from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 from diffsynth.utils.data import save_video
 
 from prompt_rewrite import format_proxy_prompt, read_prompt_index, tokenize_prompt_batch
-from proxy_types import PROXY_TYPES
+from proxy_types import PROXY_TYPES, validate_proxy_type
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
 from validation import load_validation_cases, save_validation_videos
 
@@ -41,6 +41,8 @@ def endpoint_loss(prediction, target, model_frames, frame_counts):
 
 def load_config(path, stage=None):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    if cfg.get("default_proxy_type") is not None:
+        validate_proxy_type(cfg["default_proxy_type"])
     if stage is None:
         return cfg
 
@@ -203,6 +205,7 @@ def setup_data(cfg):
         cfg["dataset_dir"], cfg["selected_shards"], cfg.get("source_frames", cfg["frames"]),
         cfg["width"], cfg["height"], cfg["fps"], require_full_clip="source_frames" in cfg,
         segments=cfg.get("segments_per_video", 1), prompts=prompts, typed_proxies=cfg.get("typed_proxies", False),
+        default_proxy_type=cfg.get("default_proxy_type"),
     )
     if "expected_pairs" in cfg and len(data.records) != cfg["expected_pairs"]:
         raise ValueError(f"Expected {cfg['expected_pairs']} source pairs, found {len(data.records)}")
@@ -222,7 +225,10 @@ def training_loop(cfg):
     )
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
-    validation_cases = load_validation_cases(validation) if accelerator.is_main_process else []
+    validation_cases = (
+        load_validation_cases(validation, default_proxy_type=cfg.get("default_proxy_type"))
+        if accelerator.is_main_process else []
+    )
     dataset = setup_data(cfg)
     micro_batch_size = cfg.get("micro_batch_size", 1)
     if micro_batch_size < 1:
@@ -348,14 +354,15 @@ def main():
         print(f"PREFLIGHT OK pairs={len(dataset)} sample={sample['id']} loss={loss.item():.6f} optimizer_steps=0", flush=True)
     else:
         size = (cfg["width"], cfg["height"])
+        proxy_type = args.proxy_type or cfg.get("default_proxy_type")
         proxy, _ = read_clip(
             args.proxy, cfg.get("source_frames", cfg["frames"]), size, cfg["fps"],
-            require_full_clip="source_frames" in cfg, proxy_type=args.proxy_type,
+            require_full_clip="source_frames" in cfg, proxy_type=proxy_type,
         )
         reference = read_ref(args.reference, size)
         model = ProxyBridge(cfg, "cuda").eval()
         model.restore_lora(args.lora)
-        frames = model.render(proxy, reference, args.prompt, args.steps, proxy_type=args.proxy_type)
+        frames = model.render(proxy, reference, args.prompt, args.steps, proxy_type=proxy_type)
         save_video(frames, args.output, fps=cfg["fps"], quality=5)
 
 

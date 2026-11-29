@@ -67,9 +67,9 @@ scene_example_000001.json
 | `depth` | 用固定映射把相机可见表面的深度编码成的可视视频 | 同一训练集统一深度方向、映射、尺度和无效像素约定。准备数据时将原始浮点深度转换为视频 |
 | `coarse_mesh` | 简化网格按目标相机逐帧渲染的视频 | 保持网格、相机和可见物体的动画对齐。准备数据时将网格渲成视频 |
 
-现有 Magpie 配置走原有流程。混合训练时，在训练 JSON 配置中设置 `"typed_proxies": true`，并在每个 tar 样本的 `*.json` 里声明 `"proxy_type": "semantic"` 等字段。开启后，缺失该字段的旧样本按 `graybox` 处理。两阶段切片会继承原视频类型。配置 `prompt_index` 时，索引需要覆盖所选的每个样本 ID，类型仍从 tar 元数据读取。自制数据也可省略 `prompt_index`，直接使用元数据中的正文。标签在编码前添加，原索引可继续保存正文。
+Magpie 配置通过 `"default_proxy_type": "graybox"` 统一标注白模样本，原始 tar 和 prompt 索引可以直接复用。混合训练时，设置 `"typed_proxies": true`，并在 tar 样本的 `*.json` 里声明 `"proxy_type": "semantic"` 等字段。样本声明优先，缺失时使用配置默认值。若混合配置省略默认值，缺失类型的旧样本按 `graybox` 处理。两阶段切片继承原视频类型。配置 `prompt_index` 时，索引须覆盖所选的每个样本 ID。自制数据也可省略 `prompt_index`，直接使用元数据中的正文。标签和固定说明在编码前添加。
 
-推理使用对应的 `--proxy-type`。自备有类型的验证媒体时，可在 `validation.proxy_types` 中按 case ID 声明类型，例如 `{"semantic/scene01": "semantic"}`。验证索引会记录该类型和送入模型的完整 prompt。`validation.py` 的下载流程仍用于官方 Magpie 验证集。
+推理通过 `--proxy-type` 覆盖默认类型。验证也使用默认类型，自备验证媒体可在 `validation.proxy_types` 中按 case ID 覆盖，例如 `{"semantic/scene01": "semantic"}`。验证索引记录该类型和送入模型的完整 prompt。`validation.py` 的下载流程仍用于官方 Magpie 验证集。
 
 ## 两阶段如何切分
 

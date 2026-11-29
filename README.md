@@ -118,7 +118,7 @@ CUDA_VISIBLE_DEVICES=0 python train_bridge.py \
 
 `--steps 2` 会用第一次预测与代理 latent 的中点再跑一次 DiT。一次或两次均按相同的模型和数据配置加载。
 
-显式指定 `--proxy-type` 可选择 `graybox`（白模或灰模）、`semantic`、`depth` 或 `coarse_mesh`。输入仍是一段代理视频、一张 RGB 首帧和原始 prompt。程序会给 prompt 添加类型标签和对应的固定说明，省略参数则沿用原始 prompt。现有 Magpie 权重来自灰模训练，其他类型需要新的配对监督。[代理格式与混合训练](docs/data.md#代理类型与混合训练)
+显式指定 `--proxy-type` 可选择 `graybox`（白模或灰模）、`semantic`、`depth` 或 `coarse_mesh`。省略参数时使用配置的 `default_proxy_type`，Magpie 配置设为 `graybox`。程序把类型标签和固定说明加到原始 prompt 上。其他类型需要对应的配对监督。[代理格式与混合训练](docs/data.md#代理类型与混合训练)
 
 ## 项目文件
 

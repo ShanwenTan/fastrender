@@ -96,7 +96,7 @@ def paired_entries(members):
 class SolarPairs(Dataset):
     def __init__(
         self, root, selected, frames, width, height, fps, *, require_full_clip=False, segments=1, prompts=None,
-        typed_proxies=False,
+        typed_proxies=False, default_proxy_type=None,
     ):
         self.root = Path(root)
         self.frames = frames
@@ -104,6 +104,8 @@ class SolarPairs(Dataset):
         self.size = (width, height)
         self.fps = fps
         self.require_full_clip = require_full_clip
+        if default_proxy_type is not None:
+            validate_proxy_type(default_proxy_type)
         self.records = []
         self.members = {}
         for name in json.loads(Path(selected).read_text()):
@@ -118,7 +120,9 @@ class SolarPairs(Dataset):
                     if prompts is None or typed_proxies:
                         with archive.extractfile(entry) as contents:
                             metadata = json.load(contents)
-                    proxy_type = validate_proxy_type(metadata.get("proxy_type", "graybox")) if typed_proxies else None
+                    proxy_type = default_proxy_type
+                    if typed_proxies:
+                        proxy_type = validate_proxy_type(metadata.get("proxy_type", default_proxy_type or "graybox"))
                     if prompts is None:
                         prompt = clean_prompt(metadata.get("prompt"))
                     else:
