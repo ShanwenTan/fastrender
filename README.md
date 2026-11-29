@@ -89,6 +89,18 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 
 多卡进程数、`micro_batch_size`、`gradient_accumulation_steps` 与 `global_batch_size` 要相互匹配。使用其他数据时，同步更新 shard 清单、原视频总数 `expected_pairs` 和 `curriculum` 中的阶段设置。省略 stage 参数的 `scripts/train.sh` 保留原来的独立全量训练入口。LoRA 文件保存模型适配器，精确恢复训练所需的优化器及随机数状态需要另存。
 
+### 每 100 步的固定验证出片
+
+首次在服务器准备验证数据时运行以下命令。
+
+~~~bash
+python validation.py --config configs/train_magpie_full_b32.json
+~~~
+
+它从 [SolarRenderer 的 Magpie held-out 集](https://huggingface.co/datasets/Enderfga/SolarRenderer-Data#contents) 获取配置固定的 5 个 case。每个 case 在 `data/FastRender/validation/magpie/` 下保存代理 `condition.mp4`、RGB 首帧 `first_frame.png`、改写后的 `prompt.txt` 和 RGB 真值 `render.mp4`。这些数据独立于训练索引。
+
+阶段一和阶段二每到 `save_every`（默认 100 个优化器步），都会保存对应的 LoRA，再串行生成这 5 条 **158 帧、24 FPS** 的单步渲染。全片验证在两个阶段使用同一组输入和尺寸。输出目录为 `<阶段输出目录>/validation/step-000100/`，其中 `cases.json` 关联生成视频、对应权重、代理、首帧、prompt 和 RGB 真值。验证只读取代理、首帧和 prompt 来生成，RGB 真值供对照观看。
+
 ## 4. 一步或两步渲染
 
 准备 158 帧、24 FPS 的代理 MP4、与第 1 帧配准的 RGB PNG、prompt 和训练导出的 LoRA。以下命令输出 158 帧 RGB 视频。

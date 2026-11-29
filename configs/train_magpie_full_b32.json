@@ -28,6 +28,16 @@
   "epochs": 8,
   "max_steps": 1200,
   "save_every": 100,
+  "validation": {
+    "data_dir": "data/FastRender/validation",
+    "cases": [
+      "magpie/scene09_player1_029250",
+      "magpie/scene09_player4_039250",
+      "magpie/scene09_player6_044250",
+      "magpie/scene19_player11_017750",
+      "magpie/scene19_player23_000500"
+    ]
+  },
   "log_every": 10,
   "micro_batch_size": 4,
   "global_batch_size": 32,

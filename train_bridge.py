@@ -20,6 +20,7 @@ from diffsynth.utils.data import save_video
 
 from prompt_rewrite import read_prompt_index, tokenize_prompt_batch
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
+from validation import load_validation_cases, save_validation_videos
 
 
 def fix_reference(latent, reference):
@@ -97,21 +98,21 @@ class ProxyBridge(DiffusionTrainingModule):
             self.restore_lora(init_lora)
 
     @torch.no_grad()
-    def encode_batch(self, videos, *, pad_to_model=False):
+    def encode_batch(self, videos, *, model_frames=None):
         prepared = []
         for frames in videos:
-            if pad_to_model:
+            if model_frames is not None:
                 # Wan's causal VAE consumes one initial frame, then groups of four.
-                padding = self.model_frames - len(frames)
+                padding = model_frames - len(frames)
                 if not 0 <= padding <= 3:
-                    raise ValueError(f"Cannot pad {len(frames)} real frames to {self.model_frames} frames")
+                    raise ValueError(f"Cannot pad {len(frames)} real frames to {model_frames} frames")
                 frames = frames + [frames[-1]] * padding
             prepared.append(self.pipe.preprocess_video(frames, device="cpu")[0])
         return self.pipe.vae.encode(prepared, device=self.pipe.device, tiled=False)
 
     @torch.no_grad()
-    def conditions(self, proxies, references, prompts):
-        proxy = self.encode_batch(proxies, pad_to_model=True)
+    def conditions(self, proxies, references, prompts, *, model_frames):
+        proxy = self.encode_batch(proxies, model_frames=model_frames)
         reference = self.encode_batch(([frame] for frame in references))
         ids, mask = tokenize_prompt_batch(self.pipe.tokenizer, prompts, self.prompt_padding_floor)
         ids, mask = ids.to(self.pipe.device), mask.to(self.pipe.device)
@@ -136,8 +137,11 @@ class ProxyBridge(DiffusionTrainingModule):
             [pair["proxy"] for pair in pairs],
             [pair["reference"] for pair in pairs],
             [pair["prompt"] for pair in pairs],
+            model_frames=self.model_frames,
         )
-        target = self.encode_batch((pair["target"] for pair in pairs), pad_to_model=True).float()
+        target = self.encode_batch(
+            (pair["target"] for pair in pairs), model_frames=self.model_frames,
+        ).float()
         if source.shape != target.shape or reference.shape != target[:, :, :1].shape:
             raise ValueError(f"Source/target/reference latent shape mismatch for {[pair['id'] for pair in pairs]}")
         # Wan shares the per-token timestep vector within a local batch.
@@ -175,7 +179,11 @@ class ProxyBridge(DiffusionTrainingModule):
 
     @torch.no_grad()
     def render(self, proxy, reference, prompt, steps):
-        source, anchor, context = self.conditions([proxy], [reference], [prompt])
+        # Validation uses the full held-out clip, including during short-window training.
+        render_frames = 1 + 4 * ((len(proxy) - 1 + 3) // 4)
+        source, anchor, context = self.conditions(
+            [proxy], [reference], [prompt], model_frames=render_frames,
+        )
         prediction = self.endpoint(source, 0.0, anchor, context)
         if steps == 2:
             midpoint = torch.lerp(source.float(), prediction, 0.5)
@@ -212,6 +220,8 @@ def training_loop(cfg):
         kwargs_handlers=[DistributedDataParallelKwargs(broadcast_buffers=False)],
     )
     set_seed(cfg["seed"], device_specific=True)
+    validation = cfg.get("validation")
+    validation_cases = load_validation_cases(validation) if accelerator.is_main_process else []
     dataset = setup_data(cfg)
     micro_batch_size = cfg.get("micro_batch_size", 1)
     if micro_batch_size < 1:
@@ -284,7 +294,12 @@ def training_loop(cfg):
             if steps % cfg["save_every"] == 0:
                 accelerator.wait_for_everyone()
                 if accelerator.is_main_process:
-                    accelerator.unwrap_model(model).export_lora(out / f"step-{steps:06d}.safetensors")
+                    bridge = accelerator.unwrap_model(model)
+                    bridge.export_lora(out / f"step-{steps:06d}.safetensors")
+                    if validation_cases:
+                        save_validation_videos(bridge, cfg, validation_cases, out, steps)
+                if validation:
+                    accelerator.wait_for_everyone()
             if steps >= cfg["max_steps"]:
                 break
         if steps >= cfg["max_steps"]:
