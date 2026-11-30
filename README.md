@@ -89,6 +89,18 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 
 多卡进程数、`micro_batch_size`、`gradient_accumulation_steps` 与 `global_batch_size` 要相互匹配。使用其他数据时，同步更新 shard 清单、原视频总数 `expected_pairs` 和 `curriculum` 中的阶段设置。省略 stage 参数的 `scripts/train.sh` 保留原来的独立全量训练入口。LoRA 文件保存模型适配器，精确恢复训练所需的优化器及随机数状态需要另存。
 
+### 每步指标和 W&B
+
+主进程在每个优化器步将数值指标写入阶段输出目录的 `metrics/<运行名>.jsonl`，重跑会产生独立文件。记录跨卡、跨梯度累积批次的样本加权 loss、起点和中点各自的 loss 和起点样本比例、裁剪前梯度范数、学习率、样本和真实帧数、耗时、吞吐以及各卡显存的最大值。某一步没有采到某个桥接位置时，该位置的 loss 缺省。`log_every` 继续控制终端摘要频率。
+
+服务器上的 `llm-w` 环境完成 `wandb login` 后，在原有启动命令前加上以下环境变量即可同步，并在终端看到运行 URL。两阶段各产生一个 run。可用 `WANDB_ENTITY`、`WANDB_RUN_GROUP` 和 `WANDB_NAME` 设置组织、分组和名称。
+
+~~~bash
+WANDB_MODE=online WANDB_PROJECT=fastrender bash scripts/train_curriculum.sh configs/train_magpie_full_b32.json 8
+~~~
+
+默认保留本地 JSONL。`WANDB_MODE=offline` 还会保存可用 `wandb sync` 上传的离线记录。W&B 初始化失败时继续写本地指标。W&B 的系统监控按时间采样，训练指标按优化器步记录。
+
 ### 每 100 步的固定验证出片
 
 首次在服务器准备验证数据时运行以下命令。

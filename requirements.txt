@@ -17,3 +17,4 @@ entropack==0.1.8
 addict==2.4.0
 psutil==7.2.2
 filelock==4.2.1
+wandb==0.31.2

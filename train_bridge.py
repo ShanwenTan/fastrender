@@ -6,6 +6,7 @@ import math
 import random
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -21,6 +22,7 @@ from diffsynth.utils.data import save_video
 from prompt_rewrite import format_proxy_prompt, read_prompt_index, tokenize_prompt_batch
 from proxy_types import PROXY_TYPES, validate_proxy_type
 from solar_pairs import SolarPairs, curriculum_records, read_clip, read_ref, segment_ranges
+from step_metrics import StepLogger, collect_step_metrics
 from validation import load_validation_cases, save_validation_videos
 
 
@@ -133,7 +135,7 @@ class ProxyBridge(DiffusionTrainingModule):
         prediction = inputs.float() - (1.0 - progress) * velocity.float()
         return fix_reference(prediction, reference.float())
 
-    def forward(self, pairs, progress=None, checkpoint=True):
+    def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
         if isinstance(pairs, dict):
             pairs = (pairs,)
         source, reference, context = self.conditions(
@@ -155,7 +157,8 @@ class ProxyBridge(DiffusionTrainingModule):
             state = self.interpolate(state, target, progress)
         prediction = self.endpoint(state, progress, reference, context, checkpoint)
         frame_counts = [len(pair["target"]) for pair in pairs]
-        return endpoint_loss(prediction, target, self.model_frames, frame_counts)
+        loss = endpoint_loss(prediction, target, self.model_frames, frame_counts)
+        return (loss, progress) if return_progress else loss
 
     def interpolate(self, source, target, progress):
         state = torch.lerp(source, target, progress)
@@ -223,6 +226,13 @@ def training_loop(cfg):
         gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
         kwargs_handlers=[DistributedDataParallelKwargs(broadcast_buffers=False)],
     )
+    out = Path(cfg["output_dir"])
+    logger = StepLogger(out, cfg.get("stage")) if accelerator.is_main_process else nullcontext()
+    with logger as step_logger:
+        run_training(cfg, accelerator, out, step_logger)
+
+
+def run_training(cfg, accelerator, out, step_logger):
     set_seed(cfg["seed"], device_specific=True)
     validation = cfg.get("validation")
     validation_cases = (
@@ -248,9 +258,7 @@ def training_loop(cfg):
     optimizer = torch.optim.AdamW(trainable, lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
     steps = 0
-    out = Path(cfg["output_dir"])
     if accelerator.is_main_process:
-        out.mkdir(parents=True, exist_ok=True)
         (out / "training_config.json").write_text(json.dumps(cfg, indent=2))
         if cfg.get("stage"):
             lengths = sorted({end - start for start, end in dataset.frame_ranges})
@@ -272,6 +280,8 @@ def training_loop(cfg):
             flush=True,
         )
     started_at = time.monotonic()
+    step_started_at = started_at
+    batches = []
     optimizer.zero_grad()
     for epoch in range(cfg["epochs"]):
         if hasattr(loader, "set_epoch"):
@@ -282,21 +292,34 @@ def training_loop(cfg):
         accelerator.unwrap_model(model).pipe.text_encoder.eval()
         for pairs in loader:
             with accelerator.accumulate(model):
-                loss = model(pairs)
+                loss, progress = model(pairs, return_progress=True)
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    accelerator.clip_grad_norm_(trainable, cfg["gradient_clip"])
+                    grad_norm = accelerator.clip_grad_norm_(trainable, cfg["gradient_clip"])
                 optimizer.step()
                 optimizer.zero_grad()
+            batches.append((loss.detach(), progress, len(pairs), sum(len(pair["target"]) for pair in pairs)))
             if not accelerator.sync_gradients:
                 continue
             steps += 1
+            metrics = collect_step_metrics(accelerator, batches, grad_norm)
+            batches.clear()
+            now = time.monotonic()
+            elapsed = now - started_at
+            step_time = max(now - step_started_at, 1e-9)
+            mean_loss = metrics["bridge_loss"]
+            if step_logger is not None:
+                step_logger.record({
+                    **metrics, "step": steps, "epoch": epoch + 1,
+                    "learning_rate": optimizer.param_groups[0]["lr"],
+                    "step_time_s": step_time, "elapsed_s": elapsed,
+                    "samples_per_s": metrics["samples"] / step_time,
+                    "frames_per_s": metrics["frames"] / step_time,
+                })
             if steps == 1 or steps % cfg["log_every"] == 0:
-                mean_loss = accelerator.reduce(loss.detach(), reduction="mean").item()
                 if not math.isfinite(mean_loss):
                     raise RuntimeError(f"Non-finite loss at optimizer step {steps}: {mean_loss}")
                 if accelerator.is_main_process:
-                    elapsed = time.monotonic() - started_at
                     print(f"epoch={epoch+1} step={steps} bridge_loss={mean_loss:.5f} elapsed_s={elapsed:.1f}", flush=True)
             if steps % cfg["save_every"] == 0:
                 accelerator.wait_for_everyone()
@@ -307,6 +330,7 @@ def training_loop(cfg):
                         save_validation_videos(bridge, cfg, validation_cases, out, steps)
                 if validation:
                     accelerator.wait_for_everyone()
+            step_started_at = time.monotonic()
             if steps >= cfg["max_steps"]:
                 break
         if steps >= cfg["max_steps"]:
